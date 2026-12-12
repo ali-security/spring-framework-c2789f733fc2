@@ -1,0 +1,304 @@
+# Authored by the sealed-libraries builder: Spring Framework 5.0.7 ships no
+# GitHub Actions CI (it built on build.spring.io Bamboo). This workflow mirrors
+# the project's own Gradle build: the 4.4.1 wrapper on JDK 8 update 144 (the
+# public jar's manifest says Created-By 1.8.0_144; that javac reproduces the
+# release's class files byte for byte), running the JUnit suites of the modules
+# the CVE fixes touch (spring-beans, spring-messaging, spring-web,
+# spring-webflux, spring-webmvc), then the spring-webmvc jar task.
+#
+# repo.spring.io/plugins-release and libs-release now answer 401, so the job
+# builds io.spring.gradle:propdeps-plugin 0.0.8 from its v0.0.8 source tag into
+# mavenLocal and points the two repository blocks at Maven Central, the Gradle
+# plugin portal and Red Hat GA (com.ibm.websphere:uow for spring-tx); the
+# never-applied docbook-reference-plugin classpath entry, published only on
+# repo.spring.io, is dropped. These edits are made to the CI checkout only.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Gradle test task + selector, e.g. ':spring-webmvc:test --tests org.springframework.web.servlet.resource.ResourceHttpRequestHandlerTests'; empty runs the full suites of every leg"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    name: ${{ matrix.leg }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: beans-messaging
+            modules: "spring-beans spring-messaging"
+            artifact: false
+          - leg: web
+            modules: "spring-web"
+            artifact: false
+          - leg: webflux
+            modules: "spring-webflux"
+            artifact: false
+          - leg: webmvc
+            modules: "spring-webmvc"
+            artifact: true
+    env:
+      GRADLE_OPTS: "-Xmx3g -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8"
+      GRADLE_ARGS: "--no-daemon --console=plain --stacktrace -I ${{ github.workspace }}/../seal-test-logging.gradle"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8 (cacerts source)
+        id: temurin8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: gradle
+
+      - name: Set up JDK 1.8.0_144 (release toolchain)
+        id: jdk
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: "8.0.144"
+          cache: gradle
+
+      - name: Prepare build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The 2017 JDK's CA bundle predates today's Maven Central / Gradle
+          # certificate chains; give it the current JDK 8 truststore.
+          cp "${{ steps.temurin8.outputs.path }}/jre/lib/security/cacerts" "$JAVA_HOME/jre/lib/security/cacerts"
+          java -version
+          # XlsViewTests (Apache POI SXSSF autosizing) needs AWT fonts; this JDK's
+          # fontconfig.Ubuntu maps DejaVu at the old ttf-dejavu path, so install
+          # DejaVu and link that path to where current Ubuntu puts it.
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fontconfig fonts-dejavu-core
+          [ -e /usr/share/fonts/truetype/ttf-dejavu ] || sudo ln -s /usr/share/fonts/truetype/dejavu /usr/share/fonts/truetype/ttf-dejavu
+          # io.spring.gradle:propdeps-plugin:0.0.8 is only on repo.spring.io (401).
+          git clone -q --depth 1 --branch v0.0.8 https://github.com/spring-attic/propdeps-plugin "$RUNNER_TEMP/propdeps-plugin"
+          sed -i '/com.jfrog.artifactory/d; /artifactory.gradle/d' "$RUNNER_TEMP/propdeps-plugin/build.gradle"
+          (cd "$RUNNER_TEMP/propdeps-plugin" && ./gradlew --no-daemon --console=plain -q install)
+          ls ~/.m2/repository/io/spring/gradle/propdeps-plugin/0.0.8/
+          sed -i '/repo.spring.io\/plugins-release/c\		mavenLocal(); mavenCentral(); maven { url "https://plugins.gradle.org/m2/" }' build.gradle
+          sed -i '/io.spring.gradle:docbook-reference-plugin/d' build.gradle
+          sed -i '/repo.spring.io\/libs-release/c\		mavenCentral(); maven { url "https://maven.repository.redhat.com/ga/" }' build.gradle
+          # Reproducibility: META-INF/notice.txt expands the build year; pin it
+          # to the release year the public jar carries (2002-2018).
+          sed -i 's/expand(copyright: new Date().format("yyyy"), version: project.version)/expand(copyright: "2018", version: project.version)/' build.gradle
+          if grep -rn "repo.spring.io" --include=*.gradle .; then echo "repo.spring.io still referenced"; exit 1; fi
+          git diff --stat
+
+      - name: Write Gradle test-logging init script
+        shell: bash
+        run: |
+          # Gradle 4.4 prints nothing per test on a plain console; emit per-suite
+          # and total counts plus every skipped/failed test into the job log.
+          # spring-beans ServiceLoaderTests assume a META-INF/services
+          # DocumentBuilderFactory provider on the test classpath; JDK 8 ships
+          # none, so put xercesImpl on :spring-beans' test runtime.
+          cat > "${{ github.workspace }}/../seal-test-logging.gradle" <<'EOF'
+          allprojects { p ->
+            p.afterEvaluate {
+              if (p.path == ":spring-beans") {
+                p.dependencies { testRuntime "xerces:xercesImpl:2.11.0" }
+              }
+            }
+          }
+          allprojects {
+            tasks.withType(Test) {
+              testLogging {
+                events "failed", "skipped"
+                exceptionFormat "full"
+              }
+              afterSuite { desc, result ->
+                if (desc.className != null) {
+                  println "TEST SUITE ${desc.className}: ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped"
+                }
+                if (desc.parent == null) {
+                  println "TEST TOTALS (${project.path}): ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped -> ${result.resultType}"
+                }
+              }
+            }
+          }
+          EOF
+
+      - name: Test
+        if: ${{ inputs.test-filter == '' || matrix.artifact }}
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew ${{ inputs.test-filter }} $GRADLE_ARGS
+          else
+            tasks=""
+            for m in ${{ matrix.modules }}; do tasks="$tasks :$m:test"; done
+            ./gradlew $tasks --continue $GRADLE_ARGS
+          fi
+
+      - name: Test results summary and skipped-test reasons
+        if: ${{ !cancelled() && (inputs.test-filter == '' || matrix.artifact) }}
+        shell: bash
+        env:
+          SEAL_MODULES: ${{ inputs.test-filter == '' && matrix.modules || 'spring-beans spring-messaging spring-web spring-webflux spring-webmvc' }}
+        run: |
+          python3 - <<'EOF' | tee "${{ github.workspace }}/../seal-test-summary.txt"
+          import glob, os, re, sys
+          import xml.etree.ElementTree as ET
+          def load_sources(module):
+              # same simple class names exist in several modules (webmvc/webflux):
+              # the module under report wins, other modules fill in superclasses
+              found = {}
+              for pattern in (module + "/src/test/**/*.java", module + "/src/test/**/*.kt",
+                              "spring-*/src/test/**/*.java", "spring-*/src/test/**/*.kt"):
+                  for path in glob.glob(pattern, recursive=True):
+                      found.setdefault(os.path.splitext(os.path.basename(path))[0], open(path, encoding="utf-8").read())
+              return found
+          sources = {}
+          def group_text(g):
+              return ("opt-in TestGroup.%s not enabled; upstream runs it only with -PtestGroups=%s"
+                      % (g, g.lower()))
+          def fixture_group(cls_simple, seen=None):
+              """Assume.group(...) in a fixture/setup of the class or one of its superclasses."""
+              seen = seen or set()
+              if cls_simple in seen or cls_simple not in sources:
+                  return None
+              seen.add(cls_simple)
+              text = sources[cls_simple]
+              m = re.search(r"Assume\.group\(TestGroup\.(\w+)\)", text)
+              if m:
+                  return m.group(1)
+              ext = re.search(r"class\s+" + re.escape(cls_simple) + r"\b[^{]*?\bextends\s+(\w+)", text)
+              return fixture_group(ext.group(1), seen) if ext else None
+          def ignore_text(ann):
+              m = re.search(r"@Ignore\s*\(\s*\"([^\"]*)\"", ann)
+              if m:
+                  return "@Ignore upstream: " + m.group(1)
+              m = re.search(r"//\s*(.+)", ann)
+              if m:
+                  return "@Ignore upstream (comment: " + m.group(1).strip() + ")"
+              return "@Ignore upstream (disabled in source, no comment)"
+          def method_reason(cls_simple, method, leaf, seen=None):
+              seen = seen or set()
+              if cls_simple in seen or cls_simple not in sources:
+                  return None
+              seen.add(cls_simple)
+              text = sources[cls_simple]
+              lines = text.splitlines()
+              for i, line in enumerate(lines):
+                  if re.search(r"\b(void|fun)\s+`?" + re.escape(method) + r"`?\s*\(", line):
+                      # annotation window: lines back to the previous statement/block end
+                      j = i
+                      while j > 0 and not re.search(r"[;}]\s*(//.*)?$", lines[j - 1].strip()) and i - j < 6:
+                          j -= 1
+                      ann = "\n".join(lines[j:i + 1])
+                      if "@Ignore" in ann:
+                          return ignore_text(ann[ann.index("@Ignore"):])
+                      # method body only (brace-matched), so a neighbour's assumption never leaks in
+                      rest = "\n".join(lines[i:])
+                      depth, k, started = 0, 0, False
+                      while k < len(rest):
+                          if rest[k] == "{":
+                              depth += 1
+                              started = True
+                          elif rest[k] == "}":
+                              depth -= 1
+                              if started and depth == 0:
+                                  break
+                          k += 1
+                      body = rest[:k + 1]
+                      g = re.search(r"Assume\.group\(TestGroup\.(\w+)\)", body)
+                      if g:
+                          return group_text(g.group(1))
+                      if re.search(r"assumeTrue\(runTests\)", body):
+                          fg = fixture_group(leaf)
+                          if fg:
+                              return "runTests cleared by fixture: " + group_text(fg)
+                      # assumption may span several lines; take it up to its closing ');'
+                      a = re.search(r"((?:Assume\.\w+|\bassume\w+)\(.*?\);?)\s*\n", body, re.S)
+                      if a:
+                          expr = " ".join(a.group(1).split())
+                          # a '// ...' comment right above the assumption states why
+                          prev = body[:a.start()].rstrip().splitlines()
+                          note = prev[-1].strip() if prev and prev[-1].strip().startswith("//") else ""
+                          if "instanceof" in expr:
+                              note += " (type-specific check: the condition is false for this subclass/parameterization, so the test does not apply to it)"
+                          after = " (assumption sits after the test's own assertions, which ran and passed; only the trailing checks are inapplicable to this subclass/parameterization)" \
+                              if re.search(r"\bassert\w*\(", body[:a.start()]) else ""
+                          return "assumption not met: " + expr + ((" " + note) if note else "") + after
+                      break
+              m = re.search(r"@Ignore[^\n]*\n(?:\s*@\w+[^\n]*\n)*\s*(?:public\s+)?(?:abstract\s+)?(?:final\s+)?class\s+" + re.escape(cls_simple) + r"\b", text)
+              if m:
+                  return "class-level " + ignore_text(m.group(0).splitlines()[0])
+              ext = re.search(r"class\s+" + re.escape(cls_simple) + r"\b[^{]*?\bextends\s+(\w+)", text)
+              if ext:
+                  r = method_reason(ext.group(1), method, leaf, seen)
+                  if r:
+                      return r
+              fg = fixture_group(cls_simple)
+              if fg:
+                  return "class fixture: " + group_text(fg)
+              return None
+          def reason(cls, name):
+              simple = cls.split(".")[-1].split("$")[0]
+              leaf_text = sources.get(simple, "")
+              name = re.sub(r"\[.*$", "", name)
+              if not re.search(r"\b(void|fun)\s+`?" + re.escape(name) + r"`?\s*\(", leaf_text):
+                  g = re.search(r"Assume\.group\(TestGroup\.(\w+)\)", leaf_text)
+                  if g:
+                      return "class fixture: " + group_text(g.group(1))
+              return method_reason(simple, name, simple) or "UNEXPLAINED (no @Ignore/assumption found in source)"
+          grand = dict(suites=0, tests=0, failures=0, errors=0, skipped=0)
+          all_files = []
+          for module in os.environ["SEAL_MODULES"].split():
+              totals = dict(suites=0, tests=0, failures=0, errors=0, skipped=0)
+              by_reason = {}
+              sources = load_sources(module)
+              files = sorted(glob.glob(module + "/build/test-results/**/TEST-*.xml", recursive=True))
+              all_files += files
+              for f in files:
+                  root = ET.parse(f).getroot()
+                  totals["suites"] += 1
+                  for k in ("tests", "failures", "errors", "skipped"):
+                      totals[k] += int(root.get(k, 0))
+                  for tc in root.iter("testcase"):
+                      if tc.find("skipped") is not None:
+                          cls, name = tc.get("classname"), tc.get("name")
+                          by_reason.setdefault(reason(cls, name), []).append(cls.split(".")[-1] + "." + name)
+              for r, tests in sorted(by_reason.items(), key=lambda kv: -len(kv[1])):
+                  print(f"SKIP REASON [{module}] ({len(tests)} tests): {r} :: " + ", ".join(tests))
+              passed = totals["tests"] - totals["failures"] - totals["errors"] - totals["skipped"]
+              print(f"JUNIT SUMMARY [{module}]: " + "suites={suites} tests={tests} failures={failures} errors={errors} skipped={skipped}".format(**totals) + f" passed={passed}")
+              for k in grand:
+                  grand[k] += totals[k]
+          passed = grand["tests"] - grand["failures"] - grand["errors"] - grand["skipped"]
+          print("JUNIT SUMMARY [leg]: suites={suites} tests={tests} failures={failures} errors={errors} skipped={skipped}".format(**grand) + f" passed={passed}")
+          if not all_files or grand["failures"] or grand["errors"]:
+              print("TEST RESULT: FAILED (no results or failures/errors present)")
+              sys.exit(1)
+          print("TEST RESULT: ALL EXECUTED TESTS PASSED")
+          EOF
+
+      - name: Build jar
+        if: ${{ matrix.artifact }}
+        shell: bash
+        run: |
+          ./gradlew :spring-webmvc:jar $GRADLE_ARGS
+          ls -l spring-webmvc/build/libs/
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ matrix.artifact }}
+        with:
+          name: spring-webmvc-jar
+          path: spring-webmvc/build/libs/spring-webmvc-5.0.7.RELEASE.jar
+          if-no-files-found: error
+
+      - name: Final summary
+        if: ${{ inputs.test-filter == '' || matrix.artifact }}
+        shell: bash
+        run: |
+          grep -E "^(SKIP REASON|JUNIT SUMMARY|TEST RESULT)" "${{ github.workspace }}/../seal-test-summary.txt"
+          echo "===== leg ${{ matrix.leg }} (${{ matrix.modules }}) tests PASSED ====="
